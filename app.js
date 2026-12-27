@@ -5,7 +5,16 @@ const state={teams:[],games:[],players:[],logs:new Map(),selected:null,props:[],
 const statNames={PTS:'points',REB:'rebounds',AST:'assists',STL:'steals',BLK:'blocks'};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function setStatus(t,ok=false){$('connection').textContent=t;$('connection').style.borderColor=ok?'#28764a':'#806b35'}
-async function get(url){const r=await fetch(url,{headers:{'Accept':'application/json'}});if(!r.ok)throw new Error(`HTTP ${r.status}`);return r.json()}
+const WORKER='https://easy-dimes-proxy.kolineb0315.workers.dev';
+
+async function get(url){
+  const source=new URL(url);
+  const path=source.pathname+source.search;
+  const proxy=`${WORKER}/?path=${encodeURIComponent(path)}`;
+  const r=await fetch(proxy,{headers:{'Accept':'application/json'}});
+  if(!r.ok)throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
 function eventDate(s){try{return new Date(s).toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})}catch{return s||''}}
 function flattenTeams(d){let out=[];for(const c of d.sports||[])for(const l of c.leagues||[])for(const t of l.teams||[])out.push(t.team||t);return out}
 function getCompetitors(ev){return ev.competitions?.[0]?.competitors||[]}
