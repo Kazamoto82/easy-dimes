@@ -133,3 +133,153 @@ $('addProp').onclick=()=>{const p=state.players.find(x=>String(x.id)===$('builde
 $('clearProps').onclick=()=>{state.props=[];renderProps()};
 $('runPrediction').onclick=predict;
 renderProps();loadBase().catch(()=>{});
+/* This is an add-on patch for the current Easy Dimes app.js. */
+
+/* Easy Dimes: daily scoreboard + real game-summary player logs.
+   This override keeps the existing interface and replaces the blocked gamelog endpoint. */
+const ED_SEASON_START = '20261001';
+const ED_MAX_PARALLEL = 4;
+const ED_SLEEP = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function edDateKey(d) {
+  return `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
+}
+function edDates(start, end) {
+  const out = [];
+  const d = new Date(`${start.slice(0,4)}-${start.slice(4,6)}-${start.slice(6,8)}T12:00:00`);
+  const last = new Date(`${end.slice(0,4)}-${end.slice(4,6)}-${end.slice(6,8)}T12:00:00`);
+  while (d <= last) { out.push(edDateKey(d)); d.setDate(d.getDate()+1); }
+  return out;
+}
+async function edPool(items, limit, task) {
+  let next = 0;
+  const workers = Array.from({length:Math.min(limit,items.length)}, async () => {
+    while (next < items.length) {
+      const index = next++;
+      await task(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+}
+function edReadCache(key) {
+  try { const value=localStorage.getItem(key); return value ? JSON.parse(value) : null; } catch { return null; }
+}
+function edWriteCache(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
+}
+async function edScoreboard(date) {
+  const key=`ed_score_${date}`;
+  const cached=edReadCache(key);
+  if (cached) return cached;
+  const data=await get(`${API}/scoreboard?dates=${date}&limit=100`);
+  const events=Array.isArray(data.events)?data.events:[];
+  edWriteCache(key,events);
+  return events;
+}
+function edCompleted(ev) {
+  return ev?.competitions?.[0]?.status?.type?.completed === true ||
+         ev?.status?.type?.completed === true;
+}
+function edStatsFromSummary(summary, playerId) {
+  const rows=[];
+  const competitors=summary.header?.competitions?.[0]?.competitors ||
+                    summary.boxscore?.teams || [];
+  const playerGroups=summary.boxscore?.players || [];
+  for (const group of playerGroups) {
+    const team=group.team || {};
+    const names=group.names || group.labels || [];
+    const statGroup=(group.statistics || [])[0];
+    const statNames=statGroup?.names || names;
+    for (const item of statGroup?.athletes || group.athletes || []) {
+      const athlete=item.athlete || {};
+      if (String(athlete.id)!==String(playerId) || item.didNotPlay) continue;
+      const values=item.stats || [];
+      const raw={};
+      statNames.forEach((name,i)=>{ raw[String(name).toUpperCase()]=values[i]; });
+      const number=(...keys)=>{
+        for (const k of keys) {
+          const v=raw[k];
+          if (v!==undefined && v!==null && v!=='' && Number.isFinite(Number(v))) return Number(v);
+        }
+        return null;
+      };
+      const comp=competitors.find(c=>String(c.team?.id)===String(team.id));
+      const opponent=competitors.find(c=>String(c.team?.id)!==String(team.id));
+      const event=summary.header?.competitions?.[0] || summary.gameInfo || {};
+      rows.push({
+        date:event.date || summary.header?.competitions?.[0]?.date || '',
+        opponent:opponent?.team?.abbreviation || opponent?.team?.displayName || '',
+        homeAway:comp?.homeAway || '',
+        PTS:number('PTS','POINTS'),
+        REB:number('REB','REBOUNDS'),
+        AST:number('AST','ASSISTS'),
+        STL:number('STL','STEALS'),
+        BLK:number('BLK','BLOCKS'),
+        MIN:raw.MIN || raw.MINUTES || ''
+      });
+    }
+  }
+  return rows;
+}
+async function edSummary(eventId) {
+  const key=`ed_box_${eventId}`;
+  const cached=edReadCache(key);
+  if (cached) return cached;
+  const data=await get(`${API}/summary?event=${encodeURIComponent(eventId)}`);
+  edWriteCache(key,data);
+  return data;
+}
+async function loadLog(id) {
+  const cacheKey=`ed_playerlog_${id}_${ED_SEASON_START}`;
+  const cached=edReadCache(cacheKey);
+  if (cached && Array.isArray(cached) && cached.length) {
+    state.logs.set(String(id),cached);
+    return cached;
+  }
+  const player=state.players.find(p=>String(p.id)===String(id));
+  if (!player) throw new Error('Player not found in roster.');
+  const teamId=player.team?.id;
+  const teamAbbr=teamOfPlayer(player);
+  if (!teamId && !teamAbbr) throw new Error('Player team is unavailable in the roster feed.');
+
+  const today=edDateKey(new Date());
+  const dates=edDates(ED_SEASON_START,today);
+  const eventMap=new Map();
+  let done=0;
+  setStatus(`Finding ${player.displayName}'s games…`);
+  await edPool(dates,ED_MAX_PARALLEL,async date=>{
+    const events=await edScoreboard(date);
+    for (const ev of events) {
+      if (!edCompleted(ev)) continue;
+      const competitors=getCompetitors(ev);
+      const onTeam=competitors.some(c =>
+        (teamId && String(c.team?.id)===String(teamId)) ||
+        (!teamId && c.team?.abbreviation===teamAbbr)
+      );
+      if (onTeam && ev.id) eventMap.set(String(ev.id),ev);
+    }
+    done++;
+    if (done%12===0 || done===dates.length) setStatus(`Finding games… ${done}/${dates.length} dates`);
+  });
+
+  const events=[...eventMap.values()].sort((a,b)=>new Date(a.date)-new Date(b.date));
+  if (!events.length) throw new Error('No completed team games were found for this season.');
+  const rows=[];
+  let fetched=0;
+  await edPool(events,ED_MAX_PARALLEL,async ev=>{
+    // A short pause reduces burst pressure on ESPN's public endpoint.
+    await ED_SLEEP(100);
+    const summary=await edSummary(ev.id);
+    const playerRows=edStatsFromSummary(summary,id);
+    for (const row of playerRows) rows.push({...row,date:row.date||ev.date});
+    fetched++;
+    if (fetched%5===0 || fetched===events.length)
+      setStatus(`Reading box scores… ${fetched}/${events.length}`);
+  });
+  rows.sort((a,b)=>new Date(a.date)-new Date(b.date));
+  if (!rows.length) throw new Error('No player box-score entries found. The player may have changed teams or ESPN may have returned incomplete summaries.');
+  state.logs.set(String(id),rows);
+  edWriteCache(cacheKey,rows);
+  setStatus('ESPN connected · player history loaded',true);
+  return rows;
+}
