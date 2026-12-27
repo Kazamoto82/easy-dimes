@@ -283,3 +283,34 @@ async function loadLog(id) {
   setStatus('ESPN connected · player history loaded',true);
   return rows;
 }
+/* Easy Dimes: automatically load the first 10 visible player logs.
+   Remaining players can still be loaded manually with their button. */
+
+const edOriginalLoadTeamRosters = loadTeamRosters;
+
+loadTeamRosters = async function() {
+  await edOriginalLoadTeamRosters();
+  await edAutoLoadFirstCards();
+};
+
+async function edAutoLoadFirstCards() {
+  const buttons = [...document.querySelectorAll('#cards [data-load]')].slice(0, 10);
+  if (!buttons.length) return;
+
+  setStatus('Automatically loading the first 10 player logs…');
+  let loaded = 0;
+
+  for (const button of buttons) {
+    const id = button.dataset.load;
+    try {
+      await loadLog(id);
+      loaded++;
+      renderCards();
+      setStatus(`Auto-loaded ${loaded}/${buttons.length} player logs…`);
+    } catch (error) {
+      console.warn('Easy Dimes auto-load skipped a player:', error);
+    }
+  }
+
+  setStatus(`ESPN connected · ${loaded} of ${buttons.length} player logs auto-loaded`, true);
+}
