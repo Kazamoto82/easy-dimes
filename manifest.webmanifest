@@ -1,0 +1,9 @@
+{
+  "name": "Easy Dimes NBA Intelligence",
+  "short_name": "Easy Dimes",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#080a09",
+  "theme_color": "#090b0a",
+  "description": "NBA player consistency and matchup research"
+}
