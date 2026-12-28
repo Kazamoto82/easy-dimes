@@ -346,4 +346,79 @@ function edScheduleVisiblePlayerLogs() {
 }
 $('teamFilter').addEventListener('change', edScheduleVisiblePlayerLogs);
 $('playerSearch').addEventListener('input', edScheduleVisiblePlayerLogs);
+/* Easy Dimes: refresh current team rosters and load every player for a selected team.
+   On All NBA Teams, keep automatic loading to 10 players to limit ESPN requests. */
+
+async function edRefreshCurrentRosters() {
+  const cached = edReadCache('ed_players');
+  const freshPlayers = [];
+  const teams = state.teams || [];
+
+  await edPool(teams, 4, async team => {
+    try {
+      const data = await get(`${API}/teams/${team.id}/roster`);
+      const athletes = data.athletes || data.roster || [];
+      for (const entry of athletes) {
+        const athlete = entry.athlete || entry;
+        if (!athlete.id) continue;
+        freshPlayers.push({
+          ...athlete,
+          team: {
+            id: String(team.id),
+            abbreviation: team.abbreviation,
+            displayName: team.displayName || team.name
+          }
+        });
+      }
+    } catch (error) {
+      console.warn(`Roster refresh failed for ${team.abbreviation}:`, error);
+    }
+  });
+
+  if (freshPlayers.length) {
+    state.players = freshPlayers;
+    edWriteCache('ed_players', freshPlayers);
+  } else if (Array.isArray(cached) && cached.length) {
+    state.players = cached;
+  }
+
+  fillPlayerSelects();
+  renderCards();
+}
+
+loadTeamRosters = async function() {
+  setStatus('Refreshing current NBA team rosters…');
+  await edRefreshCurrentRosters();
+  await edAutoLoadFirstCards();
+};
+
+async function edAutoLoadFirstCards() {
+  const generation = ++edAutoLoadGeneration;
+  const buttons = [...document.querySelectorAll('#cards [data-load]')];
+  const selectedTeam = $('teamFilter').value;
+  const targets = selectedTeam ? buttons : buttons.slice(0, 10);
+
+  if (!targets.length) return;
+  setStatus(selectedTeam
+    ? `Loading all ${targets.length} players on ${selectedTeam}…`
+    : 'Loading the first 10 players across the NBA…');
+
+  let loaded = 0;
+  for (const button of targets) {
+    if (generation !== edAutoLoadGeneration) return;
+    try {
+      await loadLog(button.dataset.load);
+      if (generation !== edAutoLoadGeneration) return;
+      loaded++;
+      renderCards();
+      setStatus(`Loaded ${loaded}/${targets.length} player logs…`);
+    } catch (error) {
+      console.warn('Easy Dimes could not auto-load a player log:', error);
+    }
+  }
+
+  if (generation === edAutoLoadGeneration) {
+    setStatus(`ESPN connected · ${loaded}/${targets.length} player logs loaded`, true);
+  }
+}
 
