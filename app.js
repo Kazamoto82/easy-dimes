@@ -314,3 +314,36 @@ async function edAutoLoadFirstCards() {
 
   setStatus(`ESPN connected · ${loaded} of ${buttons.length} player logs auto-loaded`, true);
 }
+/* Easy Dimes: reload the first 10 visible player logs after filtering/searching. */
+let edAutoLoadGeneration = 0;
+let edAutoLoadDebounce = null;
+
+async function edAutoLoadFirstCards() {
+  const generation = ++edAutoLoadGeneration;
+  const buttons = [...document.querySelectorAll('#cards [data-load]')].slice(0, 10);
+  if (!buttons.length) return;
+  setStatus('Loading logs for the first 10 visible players…');
+  let loaded = 0;
+  for (const button of buttons) {
+    if (generation !== edAutoLoadGeneration) return;
+    try {
+      await loadLog(button.dataset.load);
+      if (generation !== edAutoLoadGeneration) return;
+      loaded++;
+      renderCards();
+      setStatus(`Loaded ${loaded}/${buttons.length} visible player logs…`);
+    } catch (error) {
+      console.warn('Easy Dimes could not auto-load a player log:', error);
+    }
+  }
+  if (generation === edAutoLoadGeneration) {
+    setStatus(`ESPN connected · ${loaded} of ${buttons.length} visible player logs loaded`, true);
+  }
+}
+function edScheduleVisiblePlayerLogs() {
+  clearTimeout(edAutoLoadDebounce);
+  edAutoLoadDebounce = setTimeout(edAutoLoadFirstCards, 300);
+}
+$('teamFilter').addEventListener('change', edScheduleVisiblePlayerLogs);
+$('playerSearch').addEventListener('input', edScheduleVisiblePlayerLogs);
+
