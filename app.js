@@ -422,3 +422,174 @@ async function edAutoLoadFirstCards() {
   }
 }
 
+
+/* Easy Dimes update: opponent history + next-game prediction engine. */
+const edNextGameCache = new Map();
+
+function edCollectScheduleEvents(root) {
+  const found = new Map();
+  function walk(value) {
+    if (!value || typeof value !== 'object') return;
+    if (Array.isArray(value)) { value.forEach(walk); return; }
+    if (value.id && value.date && Array.isArray(value.competitions)) found.set(String(value.id), value);
+    Object.values(value).forEach(walk);
+  }
+  walk(root);
+  return [...found.values()];
+}
+
+async function edGetNextGame(player) {
+  const teamId = player.team?.id;
+  const teamAbbr = teamOfPlayer(player);
+  const cacheKey = String(teamId || teamAbbr);
+  if (edNextGameCache.has(cacheKey)) return edNextGameCache.get(cacheKey);
+  let events = [];
+  if (teamId) {
+    try {
+      const schedule = await get(`${API}/teams/${teamId}/schedule`);
+      events = edCollectScheduleEvents(schedule);
+    } catch (error) {
+      console.warn('Team schedule unavailable; checking scoreboard fallback.', error);
+    }
+  }
+  if (!events.length) events = state.games || [];
+  const now = Date.now();
+  const candidates = events.filter(event => {
+    const date = new Date(event.date).getTime();
+    if (!Number.isFinite(date) || date < now - 60 * 60 * 1000) return false;
+    return getCompetitors(event).some(c =>
+      (teamId && String(c.team?.id) === String(teamId)) ||
+      (!teamId && c.team?.abbreviation === teamAbbr)
+    );
+  }).sort((a,b) => new Date(a.date) - new Date(b.date));
+  let result = null;
+  if (candidates.length) {
+    const event = candidates[0], competitors = getCompetitors(event);
+    const own = competitors.find(c =>
+      (teamId && String(c.team?.id) === String(teamId)) ||
+      (!teamId && c.team?.abbreviation === teamAbbr)
+    );
+    const other = competitors.find(c => c !== own);
+    result = {event, opponent:other?.team||null, homeAway:own?.homeAway||'', date:event.date};
+  }
+  edNextGameCache.set(cacheKey, result);
+  return result;
+}
+
+function edAvg(values) {
+  const clean = values.filter(Number.isFinite);
+  return clean.length ? clean.reduce((sum,v)=>sum+v,0)/clean.length : null;
+}
+function edHitRate(games, market, line) {
+  const values = games.map(g=>valueFor(g,market)).filter(Number.isFinite);
+  return values.length ? values.filter(v=>v>=line).length/values.length : null;
+}
+function edPct(value) { return value == null ? '—' : `${Math.round(value*100)}%`; }
+function edProjection(items) {
+  let total=0, weightTotal=0;
+  for (const item of items) if (item.value != null && item.weight > 0) {
+    total += item.value * item.weight; weightTotal += item.weight;
+  }
+  return weightTotal ? total/weightTotal : null;
+}
+function edOpponentRows(rows, matchup) {
+  const abbr=matchup?.opponent?.abbreviation;
+  return abbr ? rows.filter(g=>String(g.opponent||'').toUpperCase()===String(abbr).toUpperCase()) : [];
+}
+function edRenderH2H(player, rows, matchup) {
+  const opponentName=matchup?.opponent?.displayName||matchup?.opponent?.name||'next opponent';
+  const h2h=edOpponentRows(rows,matchup);
+  const markets=['PTS','REB','AST','PA','PR','RA','PRA','STL','BLK'];
+  if (!matchup) return `<section class="card" style="margin-top:14px"><h3 style="margin:0 0 6px;color:var(--gold)">Head-to-head vs next opponent</h3><p class="meta">No upcoming game was found for ${esc(player.displayName)}. Try again when the team schedule updates.</p></section>`;
+  const summary=markets.map(m=>{
+    const avg=edAvg(h2h.map(g=>valueFor(g,m)).filter(Number.isFinite));
+    return `<div class="statbox"><b>${avg==null?'—':avg.toFixed(1)}</b><small>${m} average</small></div>`;
+  }).join('');
+  const table=h2h.slice().sort((a,b)=>new Date(b.date)-new Date(a.date)).map(g=>
+    `<tr><td>${eventDate(g.date)}</td><td>${g.homeAway==='home'?'Home':g.homeAway==='away'?'Away':'—'}</td>${markets.map(m=>`<td>${valueFor(g,m)??'—'}</td>`).join('')}</tr>`
+  ).join('');
+  return `<section class="card" style="margin-top:14px">
+    <div class="section-head" style="margin-top:0"><div><h3 style="color:var(--gold);margin:0">Head-to-head vs ${esc(opponentName)}</h3><p>${h2h.length} current-season game${h2h.length===1?'':'s'} found · next game ${matchup.homeAway==='home'?'at home':'away'} · ${eventDate(matchup.date)}</p></div></div>
+    ${h2h.length ? `<div class="stats" style="grid-template-columns:repeat(3,minmax(0,1fr))">${summary}</div><div class="table-wrap" style="margin-top:12px"><table class="data-table"><thead><tr><th>Date</th><th>Site</th>${markets.map(m=>`<th>${m}</th>`).join('')}</tr></thead><tbody>${table}</tbody></table></div>` : `<p class="meta">No current-season head-to-head games against ${esc(opponentName)} were found in this player's loaded game history. No matchup averages are assumed.</p>`}
+  </section>`;
+}
+
+renderPlayerDetail = async function(player, rows) {
+  const market=$('stat').value, line=Number($('line').value)||0, n=Number($('window').value);
+  const summary=hitSummary(recent(rows,n),market,line);
+  let matchup=null;
+  try { matchup=await edGetNextGame(player); } catch {}
+  $('playerDetail').innerHTML=`<div class="player-top"><div class="avatar">${esc((player.firstName||player.displayName||'?')[0]+(player.lastName||'')[0])}</div><div><div class="pname">${esc(player.displayName)}</div><div class="meta">${esc(teamOfPlayer(player))} · ESPN athlete ID ${player.id}</div></div></div>
+    <div class="stats"><div class="statbox"><b>${summary.avg.toFixed(1)}</b><small>Last ${n} avg ${market}</small></div><div class="statbox"><b>${summary.hits}/${summary.vals.length}</b><small>Line hits</small></div><div class="statbox"><b>${summary.vals.length?Math.round(summary.hits/summary.vals.length*100):0}%</b><small>Hit rate</small></div><div class="statbox"><b>${summary.median.toFixed(1)}</b><small>Median</small></div></div>
+    <div class="table-wrap" style="margin-top:15px"><table class="data-table"><thead><tr><th>Date</th><th>Opponent</th><th>PTS</th><th>REB</th><th>AST</th><th>STL</th><th>BLK</th><th>PA</th><th>PR</th><th>RA</th><th>PRA</th></tr></thead><tbody>${rows.slice(-20).reverse().map(g=>`<tr><td>${eventDate(g.date)}</td><td>${esc(g.opponent||'—')}</td>${['PTS','REB','AST','STL','BLK'].map(k=>`<td>${g[k]??'—'}</td>`).join('')}<td>${valueFor(g,'PA')??'—'}</td><td>${valueFor(g,'PR')??'—'}</td><td>${valueFor(g,'RA')??'—'}</td><td>${valueFor(g,'PRA')??'—'}</td></tr>`).join('')}</tbody></table></div>
+    <div id="edPlayerH2H"><div class="empty">Checking next opponent and matchup history…</div></div>`;
+  const h2hContainer=$('edPlayerH2H');
+  if (h2hContainer) h2hContainer.outerHTML=edRenderH2H(player,rows,matchup);
+};
+
+predict = async function() {
+  const id=$('predictPlayer').value;
+  const player=state.players.find(p=>String(p.id)===String(id));
+  if(!player){$('predictionResult').innerHTML='<p class="error">Select a player first.</p>';return;}
+  const market=$('predictStat').value, line=Number($('predictLine').value);
+  $('predictionResult').innerHTML='<p>Loading recent form, opponent schedule and head-to-head results…</p>';
+  try {
+    const rows=await loadLog(id);
+    const last5=recent(rows,5), last10=recent(rows,10), last15=recent(rows,15);
+    const values=rows.map(g=>valueFor(g,market)).filter(Number.isFinite);
+    const matchup=await edGetNextGame(player), h2h=edOpponentRows(rows,matchup);
+    const homeAwayRows=matchup?.homeAway ? rows.filter(g=>g.homeAway===matchup.homeAway) : [];
+    const avg5=edAvg(last5.map(g=>valueFor(g,market)));
+    const avg10=edAvg(last10.map(g=>valueFor(g,market)));
+    const avg15=edAvg(last15.map(g=>valueFor(g,market)));
+    const seasonAvg=edAvg(values);
+    const h2hAvg=edAvg(h2h.map(g=>valueFor(g,market)));
+    const siteAvg=edAvg(homeAwayRows.map(g=>valueFor(g,market)));
+    const projectionItems=[
+      {value:avg5,weight:.35},{value:avg10,weight:.30},
+      {value:avg15,weight:.15},{value:seasonAvg,weight:.20}
+    ];
+    if(h2h.length>=2) projectionItems.push({value:h2hAvg,weight:.20});
+    if(siteAvg!=null && homeAwayRows.length>=3) projectionItems.push({value:siteAvg,weight:.10});
+    const projection=edProjection(projectionItems);
+    const rateItems=[
+      {value:edHitRate(last5,market,line),weight:.35},
+      {value:edHitRate(last10,market,line),weight:.30},
+      {value:edHitRate(last15,market,line),weight:.15},
+      {value:edHitRate(rows,market,line),weight:.20}
+    ];
+    if(h2h.length>=2) rateItems.push({value:edHitRate(h2h,market,line),weight:.20});
+    if(homeAwayRows.length>=3) rateItems.push({value:edHitRate(homeAwayRows,market,line),weight:.10});
+    const probability=edProjection(rateItems);
+    const confidence=rows.length>=15 && h2h.length>=3 && homeAwayRows.length>=3 ? 'Higher data confidence'
+      : rows.length>=10 && h2h.length>=1 ? 'Moderate data confidence'
+      : rows.length>=5 ? 'Limited data confidence' : 'Low data confidence';
+    const strength=probability==null?'Not enough data':probability>=.70?'Positive historical indicators':probability>=.55?'Slight historical lean':probability>=.45?'Mixed indicators':'Weak historical indicators';
+    const suggestedLine=projection==null?null:Math.round(projection*2)/2;
+    const matchupLabel=matchup ? `${esc(matchup.opponent?.displayName||'Opponent')} · ${matchup.homeAway==='home'?'Home':'Away'} · ${eventDate(matchup.date)}` : 'No upcoming game found';
+    $('predictionResult').innerHTML=`
+      <div class="card" style="margin-top:12px">
+        <div class="section-head" style="margin-top:0"><div><b>${esc(player.displayName)} · ${market}</b><p>${matchupLabel}</p></div><span class="pill">${confidence}</span></div>
+        <div class="stats">
+          <div class="statbox"><b>${projection==null?'—':projection.toFixed(1)}</b><small>Projected stat</small></div>
+          <div class="statbox"><b>${edPct(probability)}</b><small>Estimated line probability</small></div>
+          <div class="statbox"><b>${suggestedLine==null?'—':suggestedLine.toFixed(1)}</b><small>Model reference line</small></div>
+          <div class="statbox"><b>${edPct(edHitRate(last10,market,line))}</b><small>Last 10 hit rate</small></div>
+        </div>
+        <h4 style="margin:16px 0 8px;color:var(--gold)">Form & matchup breakdown</h4>
+        <div class="stats">
+          <div class="statbox"><b>${avg5==null?'—':avg5.toFixed(1)}</b><small>Last 5 avg · ${edPct(edHitRate(last5,market,line))} hits</small></div>
+          <div class="statbox"><b>${avg10==null?'—':avg10.toFixed(1)}</b><small>Last 10 avg · ${edPct(edHitRate(last10,market,line))} hits</small></div>
+          <div class="statbox"><b>${avg15==null?'—':avg15.toFixed(1)}</b><small>Last 15 avg · ${edPct(edHitRate(last15,market,line))} hits</small></div>
+          <div class="statbox"><b>${seasonAvg==null?'—':seasonAvg.toFixed(1)}</b><small>Season loaded avg · ${edPct(edHitRate(rows,market,line))} hits</small></div>
+          <div class="statbox"><b>${h2hAvg==null?'—':h2hAvg.toFixed(1)}</b><small>Vs opponent · ${h2h.length} games</small></div>
+          <div class="statbox"><b>${siteAvg==null?'—':siteAvg.toFixed(1)}</b><small>${matchup?.homeAway==='home'?'Home':matchup?.homeAway==='away'?'Away':'Site'} avg · ${homeAwayRows.length} games</small></div>
+        </div>
+        <p style="margin:13px 0 4px"><b>${strength}</b></p>
+        <p class="meta">Estimated line probability is a weighted blend of historical hit frequencies: last 5 (35%), last 10 (30%), last 15 (15%) and loaded-season history (20%). When at least two head-to-head games exist, matchup history is added; a site split is added only with at least three games. This is a transparent heuristic, not a statistically calibrated next-game probability.</p>
+        <p class="meta">Projection blends recent averages and loaded-season average. H2H and home/away averages are included only when sample sizes meet the thresholds above. Injuries, minutes, starting role, pace and sportsbook lines are not included.</p>
+      </div>`;
+  } catch(error) {
+    $('predictionResult').innerHTML=`<p class="error">Prediction unavailable: ${esc(error.message)}</p>`;
+  }
+};
